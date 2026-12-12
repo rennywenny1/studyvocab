@@ -2539,7 +2539,7 @@ function base64ToBlob(base64Data, mimeType = "audio/wav") {
   return new Blob([bytes], { type: mimeType });
 }
 
-async function synthesizeGeminiSentenceAudio(sentenceText, langCode, apiKey, signal, timeoutMs = 10000) {
+async function synthesizeGeminiSentenceAudio(sentenceText, langCode, apiKey, signal, timeoutMs = 6000) {
   const model = cachedWorkingTtsModel || GEMINI_TTS_MODELS[0];
   const timeoutController = new AbortController();
   const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
@@ -2614,28 +2614,6 @@ async function synthesizeGeminiSentenceAudio(sentenceText, langCode, apiKey, sig
   }
 }
 
-async function prefetchSentenceAudio(sentenceText, fileLang = "en") {
-  const cleanText = String(sentenceText || "").trim();
-  const apiKey = (state.settings.geminiApiKey || "").trim();
-  if (!cleanText || !apiKey) return;
-
-  const langCode = resolveWordLang(cleanText, fileLang);
-  const cacheKey = `${langCode}::${cleanText}`;
-  if (sentenceAudioCache.has(cacheKey) || inflightSentenceAudio.has(cacheKey)) return;
-
-  inflightSentenceAudio.add(cacheKey);
-  try {
-    const audioUrl = await synthesizeGeminiSentenceAudio(cleanText, langCode, apiKey, null, 12000);
-    if (audioUrl && !sentenceAudioCache.has(cacheKey)) {
-      sentenceAudioCache.set(cacheKey, audioUrl);
-    }
-  } catch (_) {
-    // Ignore background prefetch errors
-  } finally {
-    inflightSentenceAudio.delete(cacheKey);
-  }
-}
-
 async function speakSentence(sentenceText, fileLang = "en", buttonEl = null) {
   const cleanText = String(sentenceText || "").trim();
   if (!cleanText) return;
@@ -2675,7 +2653,7 @@ async function speakSentence(sentenceText, fileLang = "en", buttonEl = null) {
       langCode,
       apiKey,
       abortController.signal,
-      10000
+      6000
     );
     if (abortController.signal.aborted) return;
 
@@ -4492,10 +4470,7 @@ async function callGeminiApi(prompt, { maxOutputTokens = 2048, jsonMode = false 
     ? [cachedWorkingGeminiModel, ...GEMINI_FREE_MODELS.filter((m) => m !== cachedWorkingGeminiModel)]
     : GEMINI_FREE_MODELS;
 
-  const generationConfig = {
-    maxOutputTokens,
-    thinkingConfig: { thinkingBudget: 0 }
-  };
+  const generationConfig = { maxOutputTokens };
   if (jsonMode) {
     generationConfig.responseMimeType = "application/json";
   }
@@ -5160,20 +5135,19 @@ function renderStudyStage() {
 
   if (state.currentIndex >= words.length) state.currentIndex = 0;
   const wordObj = words[state.currentIndex];
-  const nextWordObj = words[(state.currentIndex + 1) % words.length];
 
   const pct = ((state.currentIndex + 1) / words.length) * 100;
   progressBarFill.style.width = `${pct}%`;
   progressText.textContent = `${state.currentIndex + 1} / ${words.length}`;
 
-  if (state.currentStep === 1) renderStep1(wordObj, words.length, nextWordObj);
+  if (state.currentStep === 1) renderStep1(wordObj, words.length);
   else if (state.currentStep === 2) renderStep2(wordObj, words.length);
   else if (state.currentStep === 3) renderStep3(wordObj, words.length);
   else if (state.currentStep === 4) renderStep4(wordObj, words, allCheckedWords);
 }
 
 // STEP 1: Introduce the word
-function renderStep1(w, total, nextWordObj = null) {
+function renderStep1(w, total) {
   const wordLang = resolveWordLang(w.word, w.fileLang);
   const targetLangName = getLangName(state.settings.targetLang || "tr");
   const needsEnrich =
@@ -5241,14 +5215,6 @@ function renderStep1(w, total, nextWordObj = null) {
     }
   });
   bindNavButtons();
-
-  if (hasRealExample) {
-    prefetchSentenceAudio(w.example, w.fileLang).then(() => {
-      if (nextWordObj?.example && !isPlaceholderExample(nextWordObj.word, nextWordObj.example)) {
-        prefetchSentenceAudio(nextWordObj.example, nextWordObj.fileLang);
-      }
-    });
-  }
 }
 
 // STEP 2: Flashcards
@@ -5852,10 +5818,6 @@ function renderStep4(w, todayWords, allCheckedWords) {
   });
 
   bindNavButtons();
-
-  if (!isPlaceholderPassage) {
-    prefetchSentenceAudio(spokenQuestionText, w.fileLang);
-  }
 }
 
 function renderPassageQuizCard(passage) {
