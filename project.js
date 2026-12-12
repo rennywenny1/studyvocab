@@ -100,7 +100,6 @@ const GEMINI_FREE_MODELS = [
 ];
 
 const GEMINI_TTS_MODELS = [
-  "gemini-3.8-flash",
   "gemini-2.5-flash-preview-tts"
 ];
 
@@ -110,6 +109,7 @@ let cachedWorkingTtsModel = null;
 // Session-only in-memory cache for Gemini sentence audio object URLs
 const sentenceAudioCache = new Map();
 const inflightSentenceAudio = new Set();
+let activeSentenceAbortController = null;
 
 const LANGUAGES = {
   auto: { name: "Auto-detect", bcp47: "en-US", tts: "en" },
@@ -398,7 +398,6 @@ function buildWordFamilyRegex(word, langCode = "en", globalFlag = true) {
   const escapedRoot = escapeRegex(root);
   const escapedExact = escapeRegex(clean);
 
-  // Matches e.g. elucidate, elucidated, elucidating, elucidates, elucidation, elucidative
   const familyPattern = `(?:${escapedExact}|${escapedRoot}(?:e|ed|es|ing|ings|ation|ations|ion|ions|ive|ively|al|ally|ant|ance|ent|ence|er|ers|or|ors|y)?)`;
   return new RegExp(`(?<![\\p{L}\\p{M}])${familyPattern}(?![\\p{L}\\p{M}])`, flags);
 }
@@ -903,7 +902,6 @@ async function turnBookPage(delta) {
   }, 250);
 }
 
-// Build clickable/highlightable word boxes positioned directly over the PDF canvas
 function buildPdfOverlayBoxes(textItems, viewport, pageLang) {
   const roots = getAllHighlightedRoots();
   const familyMatchers = roots.map((r) => ({
@@ -1092,7 +1090,7 @@ async function showBookWordPopup(word, wordLang, anchorRect) {
         defText
           ? `<div class="book-pop-def-row">
               <p class="book-pop-def">${escapeHtml(defText)}</p>
-              <button type="button" class="book-pop-mini-speak" data-speak-pop-def title="Read definition">🔊</button>
+              <button type="button" class="book-pop-mini-speak" data-speak-pop-def title="Read definition with AI">🔊</button>
             </div>`
           : ""
       }
@@ -1117,8 +1115,9 @@ async function showBookWordPopup(word, wordLang, anchorRect) {
       speakWord(word, wordLang);
     });
 
-    pop.querySelector("[data-speak-pop-def]")?.addEventListener("click", () => {
-      if (defText) speakSentence(defText, "en");
+    const speakDefBtn = pop.querySelector("[data-speak-pop-def]");
+    speakDefBtn?.addEventListener("click", () => {
+      if (defText) speakSentence(defText, "en", speakDefBtn);
     });
 
     pop.querySelectorAll("[data-pop-diff]").forEach((pill) => {
@@ -1332,7 +1331,6 @@ async function renderBookReaderPage() {
       const clean = cleanSelectedTerm(btn.dataset.bookWord);
       if (!clean) return;
 
-      // Single tap works ONLY on already-highlighted words; unhighlighted words ignore taps
       if (btn.classList.contains("highlighted") || isWordCrossPageHighlighted(clean)) {
         const resolvedLang = resolveWordLang(clean, pageLang);
         openPopupForWord(btn, clean, resolvedLang);
@@ -2413,7 +2411,7 @@ function formatDueLabel(dueDate) {
   return `Next review: in ${diffDays} days (${dueDate})`;
 }
 
-// ---------- Multi-Language Helpers, Single-Word Audio & Gemini Sentence Audio ----------
+// ---------- Multi-Language Helpers, Single-Word Audio & Gemini AI Sentence Audio ----------
 function loadSpeechVoices() {
   if (!("speechSynthesis" in window)) return;
   availableVoices = window.speechSynthesis.getVoices() || [];
@@ -2466,30 +2464,13 @@ function getDominantActiveLanguage(words) {
   return Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0] || "en";
 }
 
-function findBestVoice(langCode) {
-  if (!availableVoices.length) loadSpeechVoices();
-  const bcp47 = getLangBcp47(langCode).toLowerCase();
-  const base = langCode.toLowerCase();
-
-  const exactMatches = availableVoices.filter(
-    (v) => v.lang && v.lang.toLowerCase().replace("_", "-") === bcp47
-  );
-  const baseMatches = availableVoices.filter(
-    (v) =>
-      (v.lang && v.lang.toLowerCase().replace("_", "-").startsWith(base + "-")) ||
-      v.lang?.toLowerCase() === base
-  );
-
-  const pool = exactMatches.length ? exactMatches : baseMatches;
-  if (!pool.length) return null;
-
-  const preferred = pool.find((v) =>
-    /google|natural|neural|samantha|yuna|alice|luca|monica|kyoko/i.test(v.name)
-  );
-  return preferred || pool[0];
-}
-
 function stopCurrentPlayback() {
+  if (activeSentenceAbortController) {
+    try {
+      activeSentenceAbortController.abort();
+    } catch (_) {}
+    activeSentenceAbortController = null;
+  }
   if (activeTtsAudio) {
     try {
       activeTtsAudio.pause();
@@ -2497,22 +2478,9 @@ function stopCurrentPlayback() {
     } catch (_) {}
     activeTtsAudio = null;
   }
-  if ("speechSynthesis" in window) {
-    window.speechSynthesis.cancel();
-  }
 }
 
-function speakWithBrowserFallback(wordText, langCode) {
-  if (!("speechSynthesis" in window)) return;
-  window.speechSynthesis.cancel();
-  const utter = new SpeechSynthesisUtterance(wordText);
-  utter.lang = getLangBcp47(langCode);
-  const voice = findBestVoice(langCode);
-  if (voice) utter.voice = voice;
-  window.speechSynthesis.speak(utter);
-}
-
-function playAudioUrl(url, onFallback) {
+function playAudioUrl(url) {
   stopCurrentPlayback();
 
   const audio = document.createElement("audio");
@@ -2521,26 +2489,26 @@ function playAudioUrl(url, onFallback) {
   audio.src = url;
   activeTtsAudio = audio;
 
-  let fellBack = false;
-  const triggerFallback = () => {
-    if (fellBack) return;
-    fellBack = true;
-    if (activeTtsAudio === audio) {
-      activeTtsAudio = null;
-    }
-    if (typeof onFallback === "function") onFallback();
-  };
-
   audio.onended = () => {
     if (activeTtsAudio === audio) {
       activeTtsAudio = null;
     }
   };
 
-  audio.onerror = triggerFallback;
+  audio.onerror = () => {
+    if (activeTtsAudio === audio) {
+      activeTtsAudio = null;
+    }
+    setStatus("Ses dosyası oynatılamadı.", true);
+  };
+
   const playPromise = audio.play();
   if (playPromise && typeof playPromise.catch === "function") {
-    playPromise.catch(triggerFallback);
+    playPromise.catch(() => {
+      if (activeTtsAudio === audio) {
+        activeTtsAudio = null;
+      }
+    });
   }
 }
 
@@ -2558,7 +2526,7 @@ function speakWord(wordText, fileLang = "en") {
       ttsLang
     )}&q=${encodeURIComponent(cleanText)}`;
 
-  playAudioUrl(ttsUrl, () => speakWithBrowserFallback(cleanText, langCode));
+  playAudioUrl(ttsUrl);
 }
 
 function base64ToBlob(base64Data, mimeType = "audio/wav") {
@@ -2571,10 +2539,19 @@ function base64ToBlob(base64Data, mimeType = "audio/wav") {
   return new Blob([bytes], { type: mimeType });
 }
 
-async function synthesizeGeminiSentenceAudio(sentenceText, langCode, apiKey) {
-  const modelsToTry = cachedWorkingTtsModel
-    ? [cachedWorkingTtsModel, ...GEMINI_TTS_MODELS.filter((m) => m !== cachedWorkingTtsModel)]
-    : GEMINI_TTS_MODELS;
+async function synthesizeGeminiSentenceAudio(sentenceText, langCode, apiKey, signal, timeoutMs = 6000) {
+  const model = cachedWorkingTtsModel || GEMINI_TTS_MODELS[0];
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+
+  const onAbort = () => timeoutController.abort();
+  if (signal) {
+    if (signal.aborted) {
+      clearTimeout(timer);
+      return null;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
 
   const speechConfig = {
     voiceConfig: {
@@ -2588,50 +2565,53 @@ async function synthesizeGeminiSentenceAudio(sentenceText, langCode, apiKey) {
     speechConfig.languageCode = LANGUAGES[langCode].bcp47;
   }
 
-  for (const model of modelsToTry) {
-    try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
-        apiKey
-      )}`;
+  try {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+      apiKey
+    )}`;
 
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: "user",
-              parts: [{ text: sentenceText }]
-            }
-          ],
-          generationConfig: {
-            responseModalities: ["AUDIO"],
-            speechConfig
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: timeoutController.signal,
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [{ text: sentenceText }]
           }
-        })
-      });
+        ],
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig
+        }
+      })
+    });
 
-      if (!res.ok) {
-        if (model === cachedWorkingTtsModel) cachedWorkingTtsModel = null;
-        continue;
-      }
+    if (!res.ok) {
+      if (model === cachedWorkingTtsModel) cachedWorkingTtsModel = null;
+      return null;
+    }
 
-      const payload = await res.json().catch(() => ({}));
-      const parts = payload?.candidates?.[0]?.content?.parts || [];
-      const audioPart = parts.find(
-        (p) => p?.inlineData?.data && String(p?.inlineData?.mimeType || "").startsWith("audio/")
-      );
+    const payload = await res.json().catch(() => ({}));
+    const parts = payload?.candidates?.[0]?.content?.parts || [];
+    const audioPart = parts.find(
+      (p) => p?.inlineData?.data && String(p?.inlineData?.mimeType || "").startsWith("audio/")
+    );
 
-      if (audioPart?.inlineData?.data) {
-        cachedWorkingTtsModel = model;
-        const mimeType = audioPart.inlineData.mimeType || "audio/wav";
-        const blob = base64ToBlob(audioPart.inlineData.data, mimeType);
-        return URL.createObjectURL(blob);
-      }
-    } catch (_) {}
+    if (audioPart?.inlineData?.data) {
+      cachedWorkingTtsModel = model;
+      const mimeType = audioPart.inlineData.mimeType || "audio/wav";
+      const blob = base64ToBlob(audioPart.inlineData.data, mimeType);
+      return URL.createObjectURL(blob);
+    }
+    return null;
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onAbort);
   }
-
-  return null;
 }
 
 async function speakSentence(sentenceText, fileLang = "en", buttonEl = null) {
@@ -2644,43 +2624,57 @@ async function speakSentence(sentenceText, fileLang = "en", buttonEl = null) {
   stopCurrentPlayback();
 
   if (!apiKey) {
-    speakWithBrowserFallback(cleanText, langCode);
+    setStatus("AI ses okuma için menüdeki AI Setup alanından Gemini API anahtarını gir.", true);
     return;
   }
 
   const cacheKey = `${langCode}::${cleanText}`;
   const cachedUrl = sentenceAudioCache.get(cacheKey);
   if (cachedUrl) {
-    playAudioUrl(cachedUrl, () => speakWithBrowserFallback(cleanText, langCode));
+    playAudioUrl(cachedUrl);
     return;
   }
 
   if (inflightSentenceAudio.has(cacheKey)) return;
   inflightSentenceAudio.add(cacheKey);
 
+  const abortController = new AbortController();
+  activeSentenceAbortController = abortController;
+
   const prevTitle = buttonEl?.title || "";
   if (buttonEl) {
     buttonEl.disabled = true;
-    buttonEl.title = "Generating natural voice...";
+    buttonEl.title = "AI ses üretiliyor...";
   }
 
   try {
-    const audioUrl = await synthesizeGeminiSentenceAudio(cleanText, langCode, apiKey);
-    stopCurrentPlayback();
+    const audioUrl = await synthesizeGeminiSentenceAudio(
+      cleanText,
+      langCode,
+      apiKey,
+      abortController.signal,
+      6000
+    );
+    if (abortController.signal.aborted) return;
+
     if (audioUrl) {
       sentenceAudioCache.set(cacheKey, audioUrl);
-      playAudioUrl(audioUrl, () => speakWithBrowserFallback(cleanText, langCode));
+      playAudioUrl(audioUrl);
     } else {
-      speakWithBrowserFallback(cleanText, langCode);
+      setStatus("AI ses üretimi zaman aşımına uğradı veya yanıt vermedi.", true);
     }
   } catch (_) {
-    stopCurrentPlayback();
-    speakWithBrowserFallback(cleanText, langCode);
+    if (!abortController.signal.aborted) {
+      setStatus("AI ses üretimi sırasında hata oluştu.", true);
+    }
   } finally {
     inflightSentenceAudio.delete(cacheKey);
+    if (activeSentenceAbortController === abortController) {
+      activeSentenceAbortController = null;
+    }
     if (buttonEl) {
       buttonEl.disabled = false;
-      buttonEl.title = prevTitle || "Pronounce sentence";
+      buttonEl.title = prevTitle || "AI ile cümleyi oku";
     }
   }
 }
@@ -2874,7 +2868,7 @@ function getAllCheckedFileWords() {
     );
 }
 
-// ---------- Daily Queue Builder (Per-PDF Locked-In Exact Order + Anti-Yığılma Additions) ----------
+// ---------- Daily Queue Builder ----------
 function getCheckedSignature() {
   return state.files
     .filter((f) => f && f.checked)
@@ -4445,7 +4439,6 @@ PASSAGE TEXT:
 ${fullPassageText}`;
 }
 
-// Routes through AI_PROXY_URL when configured, or falls back to local Gemini API key
 async function callGeminiApi(prompt, { maxOutputTokens = 2048, jsonMode = false } = {}) {
   if (AI_PROXY_URL) {
     const res = await fetch(AI_PROXY_URL, {
@@ -5199,7 +5192,7 @@ function renderStep1(w, total) {
           <div class="section-label" style="margin:0;">Example Sentence</div>
           ${
             hasRealExample
-              ? `<button id="speakExampleBtn" class="speak-btn" style="width:28px;height:28px;font-size:0.9rem;" title="Pronounce example sentence" type="button">🔊</button>`
+              ? `<button id="speakExampleBtn" class="speak-btn" style="width:28px;height:28px;font-size:0.9rem;" title="Read sentence with AI" type="button">🔊</button>`
               : ""
           }
         </div>
@@ -5224,7 +5217,7 @@ function renderStep1(w, total) {
   bindNavButtons();
 }
 
-// STEP 2: Flashcards + Dedicated "Flip!" Button + Pronunciation on Both Sides
+// STEP 2: Flashcards
 function renderStep2(w, total) {
   const wordLang = resolveWordLang(w.word, w.fileLang);
   const targetLangName = getLangName(state.settings.targetLang || "tr");
@@ -5343,7 +5336,7 @@ function renderStep2(w, total) {
   bindNavButtons();
 }
 
-// STEP 3: Manual Writing (Unicode-Safe)
+// STEP 3: Manual Writing
 function renderStep3(w, total) {
   const wordLang = resolveWordLang(w.word, w.fileLang);
   const langName = getLangName(wordLang);
@@ -5648,7 +5641,7 @@ function renderStep4(w, todayWords, allCheckedWords) {
                 id="speakQuestionBtn"
                 class="speak-btn"
                 style="width:30px;height:30px;font-size:0.92rem;"
-                title="Pronounce question sentence"
+                title="Read question sentence with AI"
                 type="button"
               >🔊</button>
             </div>`
