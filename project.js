@@ -94,14 +94,14 @@ const MIN_DAILY_WORDS = 10;
 const MAX_DAILY_REVIEWS = 25;
 
 const GEMINI_FREE_MODELS = [
+  "gemini-3.8-flash",
   "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-2.0-flash"
+  "gemini-2.5-flash-lite"
 ];
 
 const GEMINI_TTS_MODELS = [
-  "gemini-2.5-flash-preview-tts",
-  "gemini-2.0-flash"
+  "gemini-3.8-flash",
+  "gemini-2.5-flash-preview-tts"
 ];
 
 let cachedWorkingGeminiModel = null;
